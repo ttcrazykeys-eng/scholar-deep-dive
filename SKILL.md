@@ -1,75 +1,95 @@
 ---
 name: scholar-deep-dive
 description: >
-  End-to-end multi-agent workflow to retrieve a scholar's corresponding-author
-  publications via OpenAlex, download open-access PDFs with unified naming,
-  parse PDFs into text/tables/legends (with on-demand figure PNG extraction),
-  build a local scholar-rag-mcp KB, run decoupled parallel Reader & Methods-Coder
-  subagents, optionally map global collaborators and competitors, synthesize
-  research trajectories, and export reports to Markdown and Word (.docx). Use
-  when the user asks to systematically analyze a researcher's publications,
-  research trajectory, experimental protocols, methods code, and academic landscape.
+  End-to-end multi-agent workflow to retrieve a scholar's papers via OpenAlex,
+  download open-access PDFs with unified naming, parse clean article/methods/
+  tables/references sections, run a digest-first pipeline with optional Top-K
+  deep reading, conditional methods-to-code reconstruction, optional RAG and
+  author-network analysis, and synthesize research trajectories into Markdown
+  and Word (.docx). Use when the user asks to systematically analyze a
+  researcher's publications, research trajectory, experimental protocols,
+  methods code, or academic landscape.
 ---
 
 # Scholar Deep-Dive Workflow Skill
 
-A standardized, modular 6-phase multi-agent pipeline for exhaustive scholarly analysis of any Principal Investigator (PI) over a specified time window.
+A standardized, modular 6-phase pipeline for scholarly analysis of a Principal Investigator (PI) over a specified time window. It supports a default **standard** mode for lower strong-model cost and an opt-in **deep** mode for exhaustive reading.
 
-## Orchestration & Model Tiering Architecture
+## Orchestration & Model Tiering
 
-- **Main Agent (Pure Orchestrator)**: Only confirms user inputs, invokes `run_workflow` with `templates/reading_workflow.py`, verifies outputs, and reports to the user. Does **not** run heavy Phase 1–3/5/6b commands directly in the main context.
-- **Tiered Subagents** (all launched via `run_workflow` with `type_name="self"`, granting full independent access to MCPs, plugins, and skills; subagents never communicate directly with each other):
-  - **Lightweight Subagents (`light_model="flash_lite"`, default)**: Phase 1 (Discovery/Download/Naming), Phase 2 (PDF Parsing), Phase 3 (RAG KB Build), Phase 5 (Optional Network), and Phase 6b (`INDEX.md` + Word Export).
-  - **Strong Subagents (`model="inherit"`, inheriting the main model)**:
-    - **Phase 4a `Reader Agent`**: Academic deep reading (`papers/<slug>_reading.md`).
-    - **Phase 4b `Coder Agent`**: Methods-to-code reconstruction (`methods_code/<slug>_methods.md`).
-    - **Phase 6a `Research Synthesizer`**: Cross-paper research trajectory synthesis (`reports/<scholar_slug>_<year_range>_research_synthesis.md`).
+- **Main Agent (Pure Orchestrator)**: Confirms inputs, optionally defines a minimal Phase 4 worker, invokes `run_workflow` with `templates/reading_workflow.py`, verifies outputs, and reports results. It does not run heavy Phase 1–3/5/6b commands in the main context.
+- **Subagents** are launched by `run_workflow`. `type_name="self"` is the default. For Phase 4/6a, define a minimal worker before calling `run_workflow`:
 
-## Inputs & Optional Flags to Confirm with User
-1. **Target Scholar**: Name, affiliation (for OpenAlex disambiguation), domain, and authorship filter (default: `corresponding author`).
-2. **Time Window**: e.g., `2021-2026`.
-3. **Output Root Directory**: e.g., `~/<scholar_slug>/` with `publications/` (raw PDFs) and `analysis/` (`processed/`, `papers/`, `methods_code/`, `network/`, `reports/`).
-4. **Optional Feature Flags** (both default to `false` for speed and cost efficiency):
-   - `extract_figures` (`false` by default): When `false`, Phase 2 extracts **pure text + tables + figure legends** only via `scripts/parse_pdf_text.py` (no PNG rendering). Set to `true` only if full upfront PNG extraction via `paper-processing` is requested.
-   - `include_network` (`false` by default): When `false`, Phase 5 (Global Collaborator & Competitor Network) is skipped. Set to `true` only when the user explicitly requests collaborator/competitor landscape analysis.
-5. **Execution Mode**: Run **full batch parallel processing** directly by default via `run_workflow(ScriptPath=".../templates/reading_workflow.py", Args={...})`.
+  ```text
+  define_subagent(Name="scholar_paper_worker",
+                  EnableMCPTools=False,
+                  EnableSubagentTools=False,
+                  EnableWriteTools=True)
+  ```
+
+  Then pass `phase4_agent_type="scholar_paper_worker"`. This only reduces injected tool/skill overhead; it does not change model context.
+- **Lightweight subagents (`flash_lite`)**: Phase 1 (Discovery), Phase 2 (Parsing), Phase 3 (optional RAG build), Phase 4a (Digest), Phase 5 (optional Network), Phase 6b (Export), and optional synthesis map steps.
+- **Strong subagents (`inherit`)**: Phase 4b Reader, Phase 4c Coder, and Phase 6a Synthesizer.
+
+## Inputs & Flags to Confirm
+
+1. **Target Scholar**: Name, affiliation, domain, authorship filter (default: corresponding author).
+2. **Time Window**: e.g. `2021-2026`.
+3. **Output Root Directory**: e.g. `~/<scholar_slug>/`.
+4. **Mode**: `standard` (default) or `deep`.
+   - `standard`: all papers get a lightweight digest; only Top-K papers get strong-model deep reading; Coder runs conditionally on selected computational papers.
+   - `deep`: all papers get strong-model deep reading using the full article (Methods + Results + appendices), with complete figure/table coverage. This is the exhaustive mode and is intentionally more expensive.
+   - Report depth: `standard` targets 1,800–2,500 Chinese characters per reading; `deep` targets 4,000–8,000 characters and restores the full experimental/figure/table requirements.
+5. **Top-K**: `top_k_deep` (default 5) and/or explicit `deep_slugs`. The default is a year-diverse selection; confirm this with the user because it changes which papers get full treatment.
+6. **Coder**: `enable_coder` = `auto` (default), `always`, or `never`. `auto` requires a parser Methods hint or a digest indication, AND a reliable Methods/availability section. If Methods extraction is uncertain, Coder is skipped unless the user forces it.
+7. **RAG**: `enable_rag=false` by default. Enable only for later cross-paper Q&A; Phase 4 deep reading never uses RAG.
+8. **Figures**: `extract_figures=false` by default. When true, `paper-processing` runs first and the section parser runs afterward to merge and retain figure metadata.
+9. **Network**: `include_network=false` by default. When true, Phase 5 generates the network report and Phase 6a includes a collaborator/competitor section.
+10. **Synthesis**: `synthesis_mode=auto` (default), `single`, or `hierarchical`; `synthesis_group_size=10`; `synthesis_budget_tokens=80000`. Auto uses grouped summaries only when input exceeds the budget. It uses all selected deep-reading reports.
+11. **Resume**: `force_rerun=false` by default. State is stored per artifact with input hashes, prompt versions, and model names. Existing outputs with matching state are reused; stale/invalid outputs are not silently accepted.
+
+Note: `usage_stats.json` records **estimates** from prompt text and input files. It does not include runtime system prompts, tool/skill catalogs, schemas, or reasoning tokens. Do not present it as billing truth or as a guaranteed percentage saving.
 
 ## Modular 6-Phase Pipeline
-- **Phase 1 (Discovery, Download & Unified Naming — `flash_lite`)**: `literature-search-openalex` + `paper-finder`. PDFs are named `<YEAR>_<JournalShort>_<CleanSlug>.pdf` immediately at download time and indexed in `analysis/manifest.json`.
-- **Phase 2 (PDF Parsing — `flash_lite`)**:
-  - Default (`extract_figures=false`): `uv run scripts/parse_pdf_text.py` (PyMuPDF text + tables + figure-page index, zero PNGs).
-  - Full-figure mode (`extract_figures=true`): `paper-processing` (`process_paper.py`).
-  - Never read raw `.pdf` files directly with `read_file`.
-- **Phase 3 (Local RAG Knowledge Base — `flash_lite`)**: `scholar-rag-mcp` (`create_kb` / `add_document` under `<scholar_slug>`).
-- **Phase 4 (Decoupled Parallel Reading & Code — `inherit`, batches of 6)**:
-  - **4a `Reader Agent`**: Reads full `<slug>.txt` directly via `read_file` (never via RAG) and writes `analysis/papers/<slug>_reading.md`.
-  - **4b `Coder Agent`**: Reads `<slug>.txt` directly via `read_file` and writes `analysis/methods_code/<slug>_methods.md`.
-- **Phase 5 (On-Demand Author Network — `flash_lite`, only if `include_network=true`)**: `literature-search-openalex` + `scripts/build_network.py`.
-- **Phase 6 (Synthesis & Single-Point Export)**:
-  - **6a `Research Synthesizer` (`inherit`)**: Synthesizes all `papers/*_reading.md` (plus network report if present, and optional `scholar-rag-mcp` cross-paper checks) into `analysis/reports/<scholar_slug>_<year_range>_research_synthesis.md`.
-  - **6b `Exporter` (`flash_lite`)**: Single-point writes `analysis/INDEX.md` and exports publication-grade `.docx` via `uv run scripts/export_docx.py` (native Word tables, bold/italic/superscripts, Chinese+English typography, zero raw Markdown/LaTeX leakage).
 
-## On-Demand Figure Inspection & `scholar-rag-mcp` Usage Rules
-1. **On-Demand Figure Extraction**:
-   - During deep reading or follow-up Q&A, if the user asks about a specific figure (e.g., *"帮我看看 Fig. 3b 怎么回事"*), check `paper_manifest.json` for the figure's page number, render only that page at 300 PPI:
-     ```bash
-     uv run ~/.gemini/config/skills/scholar-deep-dive/scripts/extract_figure.py \
-       --pdf /path/to/<slug>.pdf --pages <PAGE_NUM> --dpi 300 --out-dir /path/to/analysis/processed/<slug>
-     ```
-     Then inspect the rendered PNG with `read_file`.
-2. **When to Use `scholar-rag-mcp` vs. `.txt`**:
-   - **Single-paper deep reading (Phase 4)**: Always `read_file` on the full `<slug>.txt` for 100% lossless coverage; do **not** use RAG.
-   - **Cross-paper synthesis (Phase 6a)**: Read `papers/*_reading.md` as primary input; optionally call `scholar-rag-mcp` (`search_chunks`) to cross-verify specific parameters or terminology across papers.
-   - **Cross-paper Follow-up Q&A (New Conversation)**: Recommend opening a new conversation pointed at `~/<scholar_slug>/`. For questions spanning multiple papers (e.g., *"Which papers in 2021–2026 used scRNA-seq and how did parameters evolve?"*), call `list_kbs` → `search_chunks` / `search_documents` on `<scholar_slug>`, then `read_file` on specific `.txt` or on-demand Figure PNGs if deeper detail is needed.
+- **Phase 1 (Discovery, Download & Naming — `flash_lite`)**: OpenAlex + `paper-finder`. Writes `analysis/discovery.json`; the workflow merges discovery with existing `manifest.json` by slug while preserving artifact state. PDFs are named `<YEAR>_<JournalShort>_<CleanSlug>.pdf`.
+- **Phase 2 (PDF Parsing — `flash_lite`)**:
+  - Default (`extract_figures=false`): `uv run scripts/parse_pdf_text.py`.
+  - Full-figure mode: `paper-processing` followed by `parse_pdf_text.py` so section files and the computational hint are still available.
+  - Outputs: `<slug>.txt` (clean article containing Methods, Results, and appendices; references removed), `_methods.txt`, `_tables.txt`, `_references.txt`, `_appendix.txt`, and `paper_manifest.json`. `_main.txt` is deprecated and is not the primary reading input.
+  - Never read raw `.pdf` files directly with `read_file`.
+- **Phase 3 (Local RAG KB — opt-in)**: `scholar-rag-mcp` build only when requested.
+- **Phase 4 (Digest-first Reading & Conditional Code)**:
+  - **4a Digest (all papers — light model)**: reads the clean article, optionally checks tables for quantitative evidence, and writes `<slug>_digest.json`.
+  - **4b Reader (strong model)**: reads the full clean article **and tables**, including Methods. `standard` runs Top-K; `deep` runs all papers. Both write `papers/<slug>_reading.md`. Detailed experimental design, figures/tables, and conclusions are required.
+  - **4c Coder (strong model, conditional)**: reads only `_methods.txt` (and Methods-related tables) and writes `methods_code/<slug>_methods.md`. Coder does not read the full article unless the user forces `enable_coder=always` after a failed Methods split.
+- **Phase 5 (On-Demand Author Network — `flash_lite`)**: OpenAlex + `scripts/build_network.py`.
+- **Phase 6 (Synthesis & Export)**:
+  - **6a Synthesizer (`inherit`)**: digest-first synthesis. Reads all digests plus **all selected** deep reports. If input exceeds the budget and `synthesis_mode=auto`, it first builds chronological group summaries, then synthesizes from those. If `include_network=true` and the report exists, it includes a network section.
+  - **6b Exporter (`flash_lite`)**: writes `INDEX.md` and runs `scripts/export_docx.py` for publication-ready `.docx` files.
+
+## On-Demand Figures & RAG Rules
+
+1. **Figure extraction**: During reading or follow-up Q&A, check `paper_manifest.json` for the figure page and render only that page at 300 PPI with `scripts/extract_figure.py`, then inspect the PNG.
+2. **RAG vs article text**:
+   - **Single-paper deep reading (Phase 4)**: read `<slug>.txt`; do not use RAG.
+   - **Synthesis (Phase 6a)**: digests + selected reading reports are primary. RAG cross-checks are optional.
+   - **Follow-up Q&A**: recommend a new conversation pointed at `~/<scholar_slug>/`; use `list_kbs` → `search_chunks` / `search_documents`, then read specific files or on-demand figures.
 
 ## Strict Conventions
-1. **Unified Naming from Phase 1**: `<YEAR>_<JournalShort>_<CleanSlug>` across PDFs, `processed/<slug>/`, `papers/<slug>_reading.md(.docx)`, and `methods_code/<slug>_methods.md`.
-2. **Concurrency Safety**: Concurrent subagents (`Reader` / `Coder`) write strictly to their own `<slug>` file paths and never append to shared files. Aggregated files (`manifest.json`, `INDEX.md`, synthesis report) are always written by a single designated agent.
-3. **Zero Fabrication**: Every quantitative metric, sample size, software version, and parameter must come verbatim from `.txt` or verified Figure PNGs. Mark verbatim parameters with `# from paper` and user inputs with `# placeholder`.
+
+1. **Unified naming**: `<YEAR>_<JournalShort>_<CleanSlug>` across PDFs, processed directories, readings, digests, and method reports.
+2. **Reading scope**: `<slug>.txt` is the canonical article. Never drop Methods, Results, or appendices from the reading input; appendices after References must remain available.
+3. **Zero fabrication**: quantitative metrics, sample sizes, software versions, and parameters must come verbatim from article text, tables, or verified figure images. Mark paper parameters with `# from paper` and user inputs with `# placeholder`.
+4. **Concurrency safety**: concurrent agents write only their own per-paper output paths; aggregated files are written by a single agent.
+5. **State honesty**: only mark an artifact done after schema/structure validation and input hashing. Do not claim token savings without measurement.
 
 ## Bundled Assets
-- `scripts/parse_pdf_text.py`: Fast PEP 723 PyMuPDF script for text + tables + figure-page indexing (no PNG rendering).
-- `scripts/extract_figure.py`: On-demand PEP 723 script to render specific PDF pages to 300 PPI PNGs.
-- `scripts/build_network.py`: Parameterized script to build collaborator/competitor tables and interactive HTML network from OpenAlex JSON exports.
-- `scripts/export_docx.py`: Deterministic PEP 723 `python-docx` exporter that converts Markdown reports into publication-grade `.docx` with native Word tables, smart column widths, inline bold/italic/math formatting, and zero raw Markdown/LaTeX leakage.
-- `templates/reading_workflow.py`: Parameterized full-pipeline `run_workflow` script with tiered models, decoupled Phase 4 Reader/Coder agents, and optional Phase 2 figures / Phase 5 network.
+
+- `scripts/parse_pdf_text.py`: text/table extraction, section splitting, reference stripping, appendix retention, and computational-method hints.
+- `scripts/workflow_helpers.py`: pure helpers for Top-K selection, hashing, state migration, validation, and synthesis grouping.
+- `scripts/extract_figure.py`: on-demand page rendering.
+- `scripts/build_network.py`: collaborator/competitor tables and HTML network.
+- `scripts/export_docx.py`: deterministic Markdown → Word exporter.
+- `templates/reading_workflow.py`: workflow orchestration with standard/deep modes, digest-first synthesis, resumable state, and telemetry.
+- `tests/`: unit tests for section splitting, selection, state, and validation.
